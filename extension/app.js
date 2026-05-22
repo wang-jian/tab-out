@@ -25,6 +25,153 @@
 
 // All open tabs — populated by fetchOpenTabs()
 let openTabs = [];
+let tabOpenedAtMap = {};
+let durationRefreshTimer = null;
+
+/* ----------------------------------------------------------------
+   TAB GROUPING — shared by dashboard render and window sort
+   ---------------------------------------------------------------- */
+
+function getLandingPagePatterns() {
+  return [
+    { hostname: 'mail.google.com', test: (p, h) =>
+        !h.includes('#inbox/') && !h.includes('#sent/') && !h.includes('#search/') },
+    { hostname: 'x.com',               pathExact: ['/home'] },
+    { hostname: 'www.linkedin.com',    pathExact: ['/'] },
+    { hostname: 'github.com',          pathExact: ['/'] },
+    { hostname: 'www.youtube.com',     pathExact: ['/'] },
+    ...(typeof LOCAL_LANDING_PAGE_PATTERNS !== 'undefined' ? LOCAL_LANDING_PAGE_PATTERNS : []),
+  ];
+}
+
+function isLandingPage(url) {
+  try {
+    const parsed = new URL(url);
+    return getLandingPagePatterns().some(p => {
+      const hostnameMatch = p.hostname
+        ? parsed.hostname === p.hostname
+        : p.hostnameEndsWith
+          ? parsed.hostname.endsWith(p.hostnameEndsWith)
+          : false;
+      if (!hostnameMatch) return false;
+      if (p.test)       return p.test(parsed.pathname, url);
+      if (p.pathPrefix) return parsed.pathname.startsWith(p.pathPrefix);
+      if (p.pathExact)  return p.pathExact.includes(parsed.pathname);
+      return parsed.pathname === '/';
+    });
+  } catch { return false; }
+}
+
+function getCustomGroups() {
+  return typeof LOCAL_CUSTOM_GROUPS !== 'undefined' ? LOCAL_CUSTOM_GROUPS : [];
+}
+
+function matchCustomGroup(url) {
+  try {
+    const parsed = new URL(url);
+    return getCustomGroups().find(r => {
+      const hostMatch = r.hostname
+        ? parsed.hostname === r.hostname
+        : r.hostnameEndsWith
+          ? parsed.hostname.endsWith(r.hostnameEndsWith)
+          : false;
+      if (!hostMatch) return false;
+      if (r.pathPrefix) return parsed.pathname.startsWith(r.pathPrefix);
+      return true;
+    }) || null;
+  } catch { return null; }
+}
+
+function getTabGroupKey(url) {
+  if (!url) return '';
+  try {
+    if (isLandingPage(url)) return '__landing-pages__';
+    const customRule = matchCustomGroup(url);
+    if (customRule) return customRule.groupKey;
+    if (url.startsWith('file://')) return 'local-files';
+    return new URL(url).hostname || '';
+  } catch { return ''; }
+}
+
+function isLandingDomain(domain) {
+  const patterns = getLandingPagePatterns();
+  const landingHostnames = new Set(patterns.map(p => p.hostname).filter(Boolean));
+  const landingSuffixes = patterns.map(p => p.hostnameEndsWith).filter(Boolean);
+  if (landingHostnames.has(domain)) return true;
+  return landingSuffixes.some(s => domain.endsWith(s));
+}
+
+function compareGroupKeys(a, b, countByKey = {}) {
+  const aIsLanding = a === '__landing-pages__';
+  const bIsLanding = b === '__landing-pages__';
+  if (aIsLanding !== bIsLanding) return aIsLanding ? -1 : 1;
+
+  const aIsPriority = isLandingDomain(a);
+  const bIsPriority = isLandingDomain(b);
+  if (aIsPriority !== bIsPriority) return aIsPriority ? -1 : 1;
+
+  const countDiff = (countByKey[b] || 0) - (countByKey[a] || 0);
+  if (countDiff !== 0) return countDiff;
+
+  return a.localeCompare(b);
+}
+
+function isInternalTabUrl(url) {
+  const u = url || '';
+  return (
+    u.startsWith('chrome://') ||
+    u.startsWith('chrome-extension://') ||
+    u.startsWith('about:') ||
+    u.startsWith('edge://') ||
+    u.startsWith('brave://')
+  );
+}
+
+/**
+ * groupTabsByDomain(tabs)
+ *
+ * Groups tab objects into domainGroups using the same rules as the dashboard.
+ */
+function groupTabsByDomain(tabs) {
+  const groupMap = {};
+  const landingTabs = [];
+
+  for (const tab of tabs) {
+    try {
+      if (isLandingPage(tab.url)) {
+        landingTabs.push(tab);
+        continue;
+      }
+
+      const customRule = matchCustomGroup(tab.url);
+      if (customRule) {
+        const key = customRule.groupKey;
+        if (!groupMap[key]) groupMap[key] = { domain: key, label: customRule.groupLabel, tabs: [] };
+        groupMap[key].tabs.push(tab);
+        continue;
+      }
+
+      const hostname = getTabGroupKey(tab.url);
+      if (!hostname) continue;
+
+      if (!groupMap[hostname]) groupMap[hostname] = { domain: hostname, tabs: [] };
+      groupMap[hostname].tabs.push(tab);
+    } catch {
+      // Skip malformed URLs
+    }
+  }
+
+  if (landingTabs.length > 0) {
+    groupMap['__landing-pages__'] = { domain: '__landing-pages__', tabs: landingTabs };
+  }
+
+  const countByKey = {};
+  for (const g of Object.values(groupMap)) countByKey[g.domain] = g.tabs.length;
+
+  return Object.values(groupMap).sort((a, b) =>
+    compareGroupKeys(a.domain, b.domain, countByKey)
+  );
+}
 
 /**
  * fetchOpenTabs()
@@ -32,8 +179,19 @@ let openTabs = [];
  * Reads all currently open browser tabs directly from Chrome.
  * Sets the extensionId flag so we can identify Tab Out's own pages.
  */
+async function loadTabOpenedAt() {
+  try {
+    const { tabOpenedAt } = await chrome.storage.local.get('tabOpenedAt');
+    tabOpenedAtMap = tabOpenedAt || {};
+  } catch {
+    tabOpenedAtMap = {};
+  }
+}
+
 async function fetchOpenTabs() {
   try {
+    await loadTabOpenedAt();
+
     const extensionId = chrome.runtime.id;
     // The new URL for this page is now index.html (not newtab.html)
     const newtabUrl = `chrome-extension://${extensionId}/index.html`;
@@ -45,6 +203,7 @@ async function fetchOpenTabs() {
       title:    t.title,
       windowId: t.windowId,
       active:   t.active,
+      openedAt: tabOpenedAtMap[t.id] || null,
       // Flag Tab Out's own pages so we can detect duplicate new tabs
       isTabOut: t.url === newtabUrl || t.url === 'chrome://newtab/',
     }));
@@ -52,6 +211,48 @@ async function fetchOpenTabs() {
     // chrome.tabs API unavailable (shouldn't happen in an extension page)
     openTabs = [];
   }
+}
+
+/**
+ * sortTabsInCurrentWindow()
+ *
+ * Reorders unpinned tabs in the current window so same-domain tabs sit together.
+ * Pinned tabs stay put; browser-internal URLs stay at the end.
+ */
+async function sortTabsInCurrentWindow() {
+  const win = await chrome.windows.getCurrent();
+  const tabs = await chrome.tabs.query({ windowId: win.id });
+
+  const pinned = tabs.filter(t => t.pinned).sort((a, b) => a.index - b.index);
+  const unpinned = tabs.filter(t => !t.pinned);
+
+  const sortable = [];
+  const internal = [];
+  for (const t of unpinned) {
+    if (isInternalTabUrl(t.url)) internal.push(t);
+    else sortable.push(t);
+  }
+
+  const countByKey = {};
+  for (const t of sortable) {
+    const key = getTabGroupKey(t.url);
+    countByKey[key] = (countByKey[key] || 0) + 1;
+  }
+
+  sortable.sort((a, b) => {
+    const cmp = compareGroupKeys(getTabGroupKey(a.url), getTabGroupKey(b.url), countByKey);
+    if (cmp !== 0) return cmp;
+    return (a.title || a.url || '').localeCompare(b.title || b.url || '');
+  });
+
+  internal.sort((a, b) => a.index - b.index);
+
+  const toMove = [...sortable, ...internal].map(t => t.id);
+  if (toMove.length > 0) {
+    await chrome.tabs.move(toMove, { index: pinned.length, windowId: win.id });
+  }
+
+  await fetchOpenTabs();
 }
 
 /**
@@ -492,6 +693,62 @@ function timeAgo(dateStr) {
 }
 
 /**
+ * formatOpenDuration(openedAt)
+ *
+ * Short relative label for how long a tab has been open (chip display).
+ */
+function formatOpenDuration(openedAt) {
+  if (!openedAt) return '';
+  const diffMs    = Date.now() - openedAt;
+  const diffMins  = Math.floor(diffMs / 60000);
+  const diffHours = Math.floor(diffMs / 3600000);
+  const diffDays  = Math.floor(diffMs / 86400000);
+
+  if (diffMins < 1)   return 'just now';
+  if (diffMins < 60)  return diffMins + ' min';
+  if (diffHours < 24) return diffHours + ' hr' + (diffHours !== 1 ? 's' : '');
+  if (diffDays < 7)   return diffDays + ' day' + (diffDays !== 1 ? 's' : '');
+  const diffWeeks = Math.floor(diffDays / 7);
+  return diffWeeks + ' wk' + (diffWeeks !== 1 ? 's' : '');
+}
+
+function oldestOpenedAtForUrl(tabs, url) {
+  let oldest = null;
+  for (const t of tabs) {
+    if (t.url === url && t.openedAt != null) {
+      if (oldest === null || t.openedAt < oldest) oldest = t.openedAt;
+    }
+  }
+  return oldest;
+}
+
+function refreshDurationLabels() {
+  document.querySelectorAll('.chip-opened').forEach(el => {
+    const openedAt = Number(el.dataset.openedAt);
+    if (!openedAt) return;
+    const label = formatOpenDuration(openedAt);
+    if (label) el.textContent = label;
+  });
+}
+
+function setupDurationRefresh() {
+  if (durationRefreshTimer) clearInterval(durationRefreshTimer);
+  durationRefreshTimer = setInterval(refreshDurationLabels, 60000);
+
+  if (!window._tabOutDurationVisibilityBound) {
+    window._tabOutDurationVisibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && durationRefreshTimer) {
+        clearInterval(durationRefreshTimer);
+        durationRefreshTimer = null;
+      } else if (!document.hidden) {
+        setupDurationRefresh();
+      }
+    });
+  }
+}
+
+/**
  * getGreeting() — "Good morning / afternoon / evening"
  */
 function getGreeting() {
@@ -754,33 +1011,60 @@ function checkTabOutDupes() {
 
 
 /* ----------------------------------------------------------------
+   PAGE CHIP RENDERER
+   ---------------------------------------------------------------- */
+
+function renderPageChip(tab, { groupDomain = '', urlCounts = {}, allTabs = [] } = {}) {
+  let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), groupDomain);
+  try {
+    const parsed = new URL(tab.url);
+    if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
+  } catch {}
+
+  const count     = urlCounts[tab.url] || 1;
+  const dupeTag   = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
+  const chipClass = count > 1 ? ' chip-has-dupes' : '';
+  const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
+  const safeTitle = label.replace(/"/g, '&quot;');
+
+  let faviconHost = '';
+  try { faviconHost = new URL(tab.url).hostname; } catch {}
+  const faviconUrl = faviconHost ? `https://www.google.com/s2/favicons?domain=${faviconHost}&sz=16` : '';
+
+  const openedAt = allTabs.length
+    ? oldestOpenedAtForUrl(allTabs, tab.url)
+    : tab.openedAt;
+  const duration   = formatOpenDuration(openedAt);
+  const openedTitle = openedAt
+    ? `Opened ${new Date(openedAt).toLocaleString()}`
+    : 'Open time tracked since extension install';
+  const durationHtml = duration
+    ? `<span class="chip-opened" data-opened-at="${openedAt || ''}" title="${openedTitle}">${duration}</span>`
+    : '';
+
+  return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
+    ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="">` : ''}
+    <span class="chip-text">${label}</span>${dupeTag}
+    ${durationHtml}
+    <div class="chip-actions">
+      <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
+      </button>
+      <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
+      </button>
+    </div>
+  </div>`;
+}
+
+/* ----------------------------------------------------------------
    OVERFLOW CHIPS ("+N more" expand button in domain cards)
    ---------------------------------------------------------------- */
 
-function buildOverflowChips(hiddenTabs, urlCounts = {}) {
-  const hiddenChips = hiddenTabs.map(tab => {
-    const label    = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), '');
-    const count    = urlCounts[tab.url] || 1;
-    const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-    const chipClass = count > 1 ? ' chip-has-dupes' : '';
-    const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-    const safeTitle = label.replace(/"/g, '&quot;');
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-    return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
-      ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
-      <span class="chip-text">${label}</span>${dupeTag}
-      <div class="chip-actions">
-        <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
-        </button>
-        <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-        </button>
-      </div>
-    </div>`;
-  }).join('');
+function buildOverflowChips(hiddenTabs, urlCounts = {}, allTabs = []) {
+  const hiddenChips = hiddenTabs
+    .map(tab => renderPageChip(tab, { urlCounts, allTabs }))
+    .join('');
 
   return `
     <div class="page-chips-overflow" style="display:none">${hiddenChips}</div>
@@ -834,34 +1118,10 @@ function renderDomainCard(group) {
   const visibleTabs = uniqueTabs.slice(0, 8);
   const extraCount  = uniqueTabs.length - visibleTabs.length;
 
-  const pageChips = visibleTabs.map(tab => {
-    let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), group.domain);
-    // For localhost tabs, prepend port number so you can tell projects apart
-    try {
-      const parsed = new URL(tab.url);
-      if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
-    } catch {}
-    const count    = urlCounts[tab.url];
-    const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-    const chipClass = count > 1 ? ' chip-has-dupes' : '';
-    const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-    const safeTitle = label.replace(/"/g, '&quot;');
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-    return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
-      ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
-      <span class="chip-text">${label}</span>${dupeTag}
-      <div class="chip-actions">
-        <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
-        </button>
-        <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-        </button>
-      </div>
-    </div>`;
-  }).join('') + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts) : '');
+  const pageChips = visibleTabs
+    .map(tab => renderPageChip(tab, { groupDomain: group.domain, urlCounts, allTabs: tabs }))
+    .join('')
+    + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts, tabs) : '');
 
   let actionsHtml = `
     <button class="action-btn close-tabs" data-action="close-domain-tabs" data-domain-id="${stableId}">
@@ -974,7 +1234,7 @@ function renderDeferredItem(item) {
       <input type="checkbox" class="deferred-checkbox" data-action="check-deferred" data-deferred-id="${item.id}">
       <div class="deferred-info">
         <a href="${item.url}" target="_blank" rel="noopener" class="deferred-title" title="${(item.title || '').replace(/"/g, '&quot;')}">
-          <img src="${faviconUrl}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px" onerror="this.style.display='none'">${item.title || item.url}
+          <img class="deferred-favicon" src="${faviconUrl}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px">${item.title || item.url}
         </a>
         <div class="deferred-meta">
           <span>${domain}</span>
@@ -1030,117 +1290,7 @@ async function renderStaticDashboard() {
   await fetchOpenTabs();
   const realTabs = getRealTabs();
 
-  // --- Group tabs by domain ---
-  // Landing pages (Gmail inbox, Twitter home, etc.) get their own special group
-  // so they can be closed together without affecting content tabs on the same domain.
-  const LANDING_PAGE_PATTERNS = [
-    { hostname: 'mail.google.com', test: (p, h) =>
-        !h.includes('#inbox/') && !h.includes('#sent/') && !h.includes('#search/') },
-    { hostname: 'x.com',               pathExact: ['/home'] },
-    { hostname: 'www.linkedin.com',    pathExact: ['/'] },
-    { hostname: 'github.com',          pathExact: ['/'] },
-    { hostname: 'www.youtube.com',     pathExact: ['/'] },
-    // Merge personal patterns from config.local.js (if it exists)
-    ...(typeof LOCAL_LANDING_PAGE_PATTERNS !== 'undefined' ? LOCAL_LANDING_PAGE_PATTERNS : []),
-  ];
-
-  function isLandingPage(url) {
-    try {
-      const parsed = new URL(url);
-      return LANDING_PAGE_PATTERNS.some(p => {
-        // Support both exact hostname and suffix matching (for wildcard subdomains)
-        const hostnameMatch = p.hostname
-          ? parsed.hostname === p.hostname
-          : p.hostnameEndsWith
-            ? parsed.hostname.endsWith(p.hostnameEndsWith)
-            : false;
-        if (!hostnameMatch) return false;
-        if (p.test)       return p.test(parsed.pathname, url);
-        if (p.pathPrefix) return parsed.pathname.startsWith(p.pathPrefix);
-        if (p.pathExact)  return p.pathExact.includes(parsed.pathname);
-        return parsed.pathname === '/';
-      });
-    } catch { return false; }
-  }
-
-  domainGroups = [];
-  const groupMap    = {};
-  const landingTabs = [];
-
-  // Custom group rules from config.local.js (if any)
-  const customGroups = typeof LOCAL_CUSTOM_GROUPS !== 'undefined' ? LOCAL_CUSTOM_GROUPS : [];
-
-  // Check if a URL matches a custom group rule; returns the rule or null
-  function matchCustomGroup(url) {
-    try {
-      const parsed = new URL(url);
-      return customGroups.find(r => {
-        const hostMatch = r.hostname
-          ? parsed.hostname === r.hostname
-          : r.hostnameEndsWith
-            ? parsed.hostname.endsWith(r.hostnameEndsWith)
-            : false;
-        if (!hostMatch) return false;
-        if (r.pathPrefix) return parsed.pathname.startsWith(r.pathPrefix);
-        return true; // hostname matched, no path filter
-      }) || null;
-    } catch { return null; }
-  }
-
-  for (const tab of realTabs) {
-    try {
-      if (isLandingPage(tab.url)) {
-        landingTabs.push(tab);
-        continue;
-      }
-
-      // Check custom group rules first (e.g. merge subdomains, split by path)
-      const customRule = matchCustomGroup(tab.url);
-      if (customRule) {
-        const key = customRule.groupKey;
-        if (!groupMap[key]) groupMap[key] = { domain: key, label: customRule.groupLabel, tabs: [] };
-        groupMap[key].tabs.push(tab);
-        continue;
-      }
-
-      let hostname;
-      if (tab.url && tab.url.startsWith('file://')) {
-        hostname = 'local-files';
-      } else {
-        hostname = new URL(tab.url).hostname;
-      }
-      if (!hostname) continue;
-
-      if (!groupMap[hostname]) groupMap[hostname] = { domain: hostname, tabs: [] };
-      groupMap[hostname].tabs.push(tab);
-    } catch {
-      // Skip malformed URLs
-    }
-  }
-
-  if (landingTabs.length > 0) {
-    groupMap['__landing-pages__'] = { domain: '__landing-pages__', tabs: landingTabs };
-  }
-
-  // Sort: landing pages first, then domains from landing page sites, then by tab count
-  // Collect exact hostnames and suffix patterns for priority sorting
-  const landingHostnames = new Set(LANDING_PAGE_PATTERNS.map(p => p.hostname).filter(Boolean));
-  const landingSuffixes = LANDING_PAGE_PATTERNS.map(p => p.hostnameEndsWith).filter(Boolean);
-  function isLandingDomain(domain) {
-    if (landingHostnames.has(domain)) return true;
-    return landingSuffixes.some(s => domain.endsWith(s));
-  }
-  domainGroups = Object.values(groupMap).sort((a, b) => {
-    const aIsLanding = a.domain === '__landing-pages__';
-    const bIsLanding = b.domain === '__landing-pages__';
-    if (aIsLanding !== bIsLanding) return aIsLanding ? -1 : 1;
-
-    const aIsPriority = isLandingDomain(a.domain);
-    const bIsPriority = isLandingDomain(b.domain);
-    if (aIsPriority !== bIsPriority) return aIsPriority ? -1 : 1;
-
-    return b.tabs.length - a.tabs.length;
-  });
+  domainGroups = groupTabsByDomain(realTabs);
 
   // --- Render domain cards ---
   const openTabsSection      = document.getElementById('openTabsSection');
@@ -1150,7 +1300,7 @@ async function renderStaticDashboard() {
 
   if (domainGroups.length > 0 && openTabsSection) {
     if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
-    openTabsSectionCount.innerHTML = `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
+    openTabsSectionCount.innerHTML = `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; <button class="action-btn" data-action="sort-tabs-window" style="font-size:11px;padding:3px 10px;" title="Reorder tabs in this window so same-site tabs sit together">Sort tabs in this window</button> &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
     openTabsMissionsEl.innerHTML = domainGroups.map(g => renderDomainCard(g)).join('');
     openTabsSection.style.display = 'block';
   } else if (openTabsSection) {
@@ -1163,6 +1313,8 @@ async function renderStaticDashboard() {
 
   // --- Check for duplicate Tab Out tabs ---
   checkTabOutDupes();
+
+  setupDurationRefresh();
 
   // --- Render "Saved for Later" column ---
   await renderDeferredColumn();
@@ -1187,6 +1339,14 @@ document.addEventListener('click', async (e) => {
   if (!actionEl) return;
 
   const action = actionEl.dataset.action;
+
+  // ---- Sort tabs in current window by domain ----
+  if (action === 'sort-tabs-window') {
+    await sortTabsInCurrentWindow();
+    await renderDashboard();
+    showToast('Tabs sorted in this window');
+    return;
+  }
 
   // ---- Close duplicate Tab Out tabs ----
   if (action === 'close-tabout-dupes') {
@@ -1479,4 +1639,14 @@ document.addEventListener('input', async (e) => {
 /* ----------------------------------------------------------------
    INITIALIZE
    ---------------------------------------------------------------- */
+
+// Hide broken favicons without inline onerror (MV3 CSP blocks inline handlers)
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (img && img.tagName === 'IMG' &&
+      (img.classList.contains('chip-favicon') || img.classList.contains('deferred-favicon'))) {
+    img.style.display = 'none';
+  }
+}, true);
+
 renderDashboard();

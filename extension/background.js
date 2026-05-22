@@ -1,17 +1,68 @@
 /**
- * background.js — Service Worker for Badge Updates
+ * background.js — Service Worker
  *
- * Chrome's "always-on" background script for Tab Out.
- * Its only job: keep the toolbar badge showing the current open tab count.
- *
- * Since we no longer have a server, we query chrome.tabs directly.
- * The badge counts real web tabs (skipping chrome:// and extension pages).
- *
- * Color coding gives a quick at-a-glance health signal:
- *   Green  (#3d7a4a) → 1–10 tabs  (focused, manageable)
- *   Amber  (#b8892e) → 11–20 tabs (getting busy)
- *   Red    (#b35a5a) → 21+ tabs   (time to cull!)
+ * - Toolbar badge: open tab count with color coding
+ * - tabOpenedAt: tracks when each tab was first opened (persisted locally)
  */
+
+const TAB_OPENED_AT_KEY = 'tabOpenedAt';
+
+// ─── Tab open time tracking ───────────────────────────────────────────────────
+
+async function getTabOpenedAtMap() {
+  const result = await chrome.storage.local.get(TAB_OPENED_AT_KEY);
+  return result[TAB_OPENED_AT_KEY] || {};
+}
+
+async function setTabOpenedAtMap(map) {
+  await chrome.storage.local.set({ [TAB_OPENED_AT_KEY]: map });
+}
+
+async function recordTabOpened(tabId) {
+  if (tabId == null) return;
+  const map = await getTabOpenedAtMap();
+  map[tabId] = Date.now();
+  await setTabOpenedAtMap(map);
+}
+
+async function removeTabOpened(tabId) {
+  const map = await getTabOpenedAtMap();
+  if (map[tabId] == null) return;
+  delete map[tabId];
+  await setTabOpenedAtMap(map);
+}
+
+/**
+ * bootstrapTabOpenedAt()
+ *
+ * Backfills timestamps for tabs missing from storage (e.g. after install/reload)
+ * and prunes entries for tabs that no longer exist.
+ */
+async function bootstrapTabOpenedAt() {
+  const tabs = await chrome.tabs.query({});
+  const map = await getTabOpenedAtMap();
+  const openIds = new Set();
+  let changed = false;
+  const now = Date.now();
+
+  for (const tab of tabs) {
+    if (tab.id == null) continue;
+    openIds.add(tab.id);
+    if (map[tab.id] == null) {
+      map[tab.id] = now;
+      changed = true;
+    }
+  }
+
+  for (const id of Object.keys(map)) {
+    if (!openIds.has(Number(id))) {
+      delete map[id];
+      changed = true;
+    }
+  }
+
+  if (changed) await setTabOpenedAtMap(map);
+}
 
 // ─── Badge updater ────────────────────────────────────────────────────────────
 
@@ -25,7 +76,6 @@ async function updateBadge() {
   try {
     const tabs = await chrome.tabs.query({});
 
-    // Only count actual web pages — skip browser internals and extension pages
     const count = tabs.filter(t => {
       const url = t.url || '';
       return (
@@ -37,57 +87,53 @@ async function updateBadge() {
       );
     }).length;
 
-    // Don't show "0" — an empty badge is cleaner
     await chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
 
     if (count === 0) return;
 
-    // Pick badge color based on workload level
     let color;
     if (count <= 10) {
-      color = '#3d7a4a'; // Green — you're in control
+      color = '#3d7a4a';
     } else if (count <= 20) {
-      color = '#b8892e'; // Amber — things are piling up
+      color = '#b8892e';
     } else {
-      color = '#b35a5a'; // Red — time to focus and close some tabs
+      color = '#b35a5a';
     }
 
     await chrome.action.setBadgeBackgroundColor({ color });
 
   } catch {
-    // If something goes wrong, clear the badge rather than show stale data
     chrome.action.setBadgeText({ text: '' });
   }
 }
 
 // ─── Event listeners ──────────────────────────────────────────────────────────
 
-// Update badge when the extension is first installed
 chrome.runtime.onInstalled.addListener(() => {
+  bootstrapTabOpenedAt();
   updateBadge();
 });
 
-// Update badge when Chrome starts up
 chrome.runtime.onStartup.addListener(() => {
+  bootstrapTabOpenedAt();
   updateBadge();
 });
 
-// Update badge whenever a tab is opened
-chrome.tabs.onCreated.addListener(() => {
+chrome.tabs.onCreated.addListener((tab) => {
+  recordTabOpened(tab.id);
   updateBadge();
 });
 
-// Update badge whenever a tab is closed
-chrome.tabs.onRemoved.addListener(() => {
+chrome.tabs.onRemoved.addListener((tabId) => {
+  removeTabOpened(tabId);
   updateBadge();
 });
 
-// Update badge when a tab's URL changes (e.g. navigating to/from chrome://)
 chrome.tabs.onUpdated.addListener(() => {
   updateBadge();
 });
 
 // ─── Initial run ─────────────────────────────────────────────────────────────
 
-// Run once immediately when the service worker first loads
+bootstrapTabOpenedAt();
 updateBadge();
