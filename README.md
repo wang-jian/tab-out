@@ -6,6 +6,10 @@ Tab Out is a Chrome extension that replaces your new tab page with a dashboard o
 
 No server. No account. No external API calls. Just a Chrome extension.
 
+> **Fork notice:** This project is forked from [zarazhangrui/tab-out](https://github.com/zarazhangrui/tab-out). Upstream credit goes to the original author; this fork adds tab sorting and open-duration tracking.
+
+**Repository:** https://github.com/wang-jian/tab-out
+
 ---
 
 ## Install with a coding agent
@@ -13,7 +17,7 @@ No server. No account. No external API calls. Just a Chrome extension.
 Send your coding agent (Claude Code, Codex, etc.) this repo and say **"install this"**:
 
 ```
-https://github.com/zarazhangrui/tab-out
+https://github.com/wang-jian/tab-out
 ```
 
 The agent will walk you through it. Takes about 1 minute.
@@ -30,6 +34,8 @@ The agent will walk you through it. Takes about 1 minute.
 - **Save for later** bookmark tabs to a checklist before closing them
 - **Localhost grouping** shows port numbers next to each tab so you can tell your vibe coding projects apart
 - **Expandable groups** show the first 8 tabs with a clickable "+N more"
+- **Sort tabs in this window** — one click reorders tabs in the current Chrome window so same-site tabs sit together (pinned tabs stay put; grouping matches the dashboard)
+- **Open duration** — each tab shows how long it has been open (e.g. `5 min`, `2 hrs`), tracked locally per tab and persisted across browser restarts
 - **100% local** your data never leaves your machine
 - **Pure Chrome extension** no server, no Node.js, no npm, no setup beyond loading the extension
 
@@ -40,7 +46,8 @@ The agent will walk you through it. Takes about 1 minute.
 **1. Clone the repo**
 
 ```bash
-git clone https://github.com/zarazhangrui/tab-out.git
+git clone https://github.com/wang-jian/tab-out.git
+cd tab-out
 ```
 
 **2. Load the Chrome extension**
@@ -54,6 +61,8 @@ git clone https://github.com/zarazhangrui/tab-out.git
 
 You'll see Tab Out.
 
+After code changes, reload the extension on `chrome://extensions` (click the reload icon on the Tab Out card).
+
 ---
 
 ## How it works
@@ -62,22 +71,24 @@ You'll see Tab Out.
 You open a new tab
   -> Tab Out shows your open tabs grouped by domain
   -> Homepages (Gmail, X, etc.) get their own group at the top
+  -> Each tab chip shows how long that tab has been open
+  -> Click "Sort tabs in this window" to group tabs by site in the tab bar
   -> Click any tab title to jump to it
   -> Close groups you're done with (swoosh + confetti)
   -> Save tabs for later before closing them
 ```
 
-Everything runs inside the Chrome extension. No external server, no API calls, no data sent anywhere. Saved tabs are stored in `chrome.storage.local`.
+Everything runs inside the Chrome extension. No external server, no API calls, no data sent anywhere. Saved tabs and open timestamps are stored in `chrome.storage.local`.
 
 ---
 
 ## Tech stack
 
-| What | How |
-|------|-----|
-| Extension | Chrome Manifest V3 |
-| Storage | chrome.storage.local |
-| Sound | Web Audio API (synthesized, no files) |
+| What       | How                                     |
+| ---------- | --------------------------------------- |
+| Extension  | Chrome Manifest V3                      |
+| Storage    | chrome.storage.local                    |
+| Sound      | Web Audio API (synthesized, no files)   |
 | Animations | CSS transitions + JS confetti particles |
 
 ---
@@ -88,4 +99,4 @@ MIT
 
 ---
 
-Built by [Zara](https://x.com/zarazhangrui)
+Built by [wjian84](https://github.com/wang-jian/tab-out)
