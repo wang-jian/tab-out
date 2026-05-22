@@ -36,6 +36,8 @@ The agent will walk you through it. Takes about 1 minute.
 - **Expandable groups** show the first 8 tabs with a clickable "+N more"
 - **Sort tabs in this window** — one click reorders tabs in the current Chrome window so same-site tabs sit together (pinned tabs stay put; grouping matches the dashboard)
 - **Open duration** — each tab shows how long it has been open (e.g. `5 min`, `2 hrs`), tracked locally per tab and persisted across browser restarts
+- **Global tab search** — search all open tabs by title or URL across windows; press `/` to focus; click a result to jump to that tab
+- **Tab share by domain** — stacked bar and per-domain breakdown showing which sites dominate your tab bar
 - **100% local** your data never leaves your machine
 - **Pure Chrome extension** no server, no Node.js, no npm, no setup beyond loading the extension
 
@@ -72,6 +74,8 @@ You open a new tab
   -> Tab Out shows your open tabs grouped by domain
   -> Homepages (Gmail, X, etc.) get their own group at the top
   -> Each tab chip shows how long that tab has been open
+  -> See which domains take the most tabs (share bar at the top)
+  -> Search tabs with / or the header search box
   -> Click "Sort tabs in this window" to group tabs by site in the tab bar
   -> Click any tab title to jump to it
   -> Close groups you're done with (swoosh + confetti)

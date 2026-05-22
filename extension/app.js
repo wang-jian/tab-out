@@ -319,7 +319,6 @@ async function closeTabsExact(urls) {
 async function focusTab(url) {
   if (!url) return;
   const allTabs = await chrome.tabs.query({});
-  const currentWindow = await chrome.windows.getCurrent();
 
   // Try exact URL match first
   let matches = allTabs.filter(t => t.url === url);
@@ -339,8 +338,18 @@ async function focusTab(url) {
 
   // Prefer a match in a different window so it actually switches windows
   const match = matches.find(t => t.windowId !== currentWindow.id) || matches[0];
-  await chrome.tabs.update(match.id, { active: true });
-  await chrome.windows.update(match.windowId, { focused: true });
+  await focusTabById(match.id);
+}
+
+async function focusTabById(tabId) {
+  if (tabId == null) return;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    await chrome.tabs.update(tabId, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  } catch {
+    // Tab may have closed since render
+  }
 }
 
 /**
@@ -965,6 +974,137 @@ const ICONS = {
    ---------------------------------------------------------------- */
 let domainGroups = [];
 
+const DOMAIN_WEIGHT_COLORS = [
+  '#c8713a', '#5a7a62', '#5a6b7a', '#b35a5a', '#8a7a62', '#6a5a8a', '#4a8a7a', '#9a6a4a',
+];
+
+const TAB_SEARCH_RESULT_LIMIT = 12;
+
+function getGroupDisplayName(group) {
+  if (group.domain === '__landing-pages__') return 'Homepages';
+  return group.label || friendlyDomain(group.domain);
+}
+
+function getSearchQuery() {
+  const input = document.getElementById('tabSearchInput');
+  return (input?.value || '').trim().toLowerCase();
+}
+
+function tabMatchesSearch(tab, query) {
+  if (!query) return true;
+  const haystack = `${tab.title || ''} ${tab.url || ''}`.toLowerCase();
+  return haystack.includes(query);
+}
+
+function filterDomainGroupsForSearch(groups, query) {
+  if (!query) return groups;
+  return groups
+    .map(g => ({ ...g, tabs: g.tabs.filter(t => tabMatchesSearch(t, query)) }))
+    .filter(g => g.tabs.length > 0);
+}
+
+function renderTabSearchResults(query) {
+  const panel = document.getElementById('tabSearchResults');
+  if (!panel) return;
+
+  const q = (query || '').trim().toLowerCase();
+  if (!q) {
+    panel.hidden = true;
+    panel.innerHTML = '';
+    return;
+  }
+
+  const matches = getRealTabs().filter(t => tabMatchesSearch(t, q));
+  if (matches.length === 0) {
+    panel.hidden = false;
+    panel.innerHTML = '<div class="tab-search-empty">No tabs match</div>';
+    return;
+  }
+
+  const shown = matches.slice(0, TAB_SEARCH_RESULT_LIMIT);
+  panel.hidden = false;
+  panel.innerHTML = shown.map(tab => {
+    const title = cleanTitle(stripTitleNoise(tab.title || ''), tab.url || '');
+    const domain = getTabGroupKey(tab.url);
+    const groupName = domain === '__landing-pages__'
+      ? 'Homepages'
+      : (matchCustomGroup(tab.url)?.groupLabel || friendlyDomain(domain));
+    const duration = formatOpenDuration(tab.openedAt);
+    const safeTitle = title.replace(/"/g, '&quot;');
+    return `<button type="button" class="tab-search-result" data-action="focus-tab-id" data-tab-id="${tab.id}">
+      <div class="tab-search-result-title">${safeTitle || tab.url}</div>
+      <div class="tab-search-result-meta">${groupName}${duration ? ` · ${duration}` : ''}</div>
+    </button>`;
+  }).join('')
+    + (matches.length > TAB_SEARCH_RESULT_LIMIT
+      ? `<div class="tab-search-more">${matches.length - TAB_SEARCH_RESULT_LIMIT} more — keep typing to narrow</div>`
+      : '');
+}
+
+function renderDomainWeightBar(groups, totalTabs) {
+  const section = document.getElementById('domainWeightSection');
+  if (!section) return;
+
+  if (!totalTabs || groups.length === 0) {
+    section.style.display = 'none';
+    return;
+  }
+
+  const rows = groups
+    .map(g => ({
+      name: getGroupDisplayName(g),
+      count: g.tabs.length,
+      pct: (g.tabs.length / totalTabs) * 100,
+    }))
+    .sort((a, b) => b.count - a.count);
+
+  const stackHtml = rows.map((row, i) =>
+    `<div class="domain-weight-segment" style="width:${row.pct}%;background:${DOMAIN_WEIGHT_COLORS[i % DOMAIN_WEIGHT_COLORS.length]}" title="${row.name}: ${row.count} tab${row.count !== 1 ? 's' : ''} (${Math.round(row.pct)}%)"></div>`
+  ).join('');
+
+  const legendHtml = rows.slice(0, 8).map((row, i) =>
+    `<div class="domain-weight-row">
+      <span class="domain-weight-label" title="${row.name}">${row.name}</span>
+      <div class="domain-weight-track">
+        <div class="domain-weight-fill" style="width:${row.pct}%;background:${DOMAIN_WEIGHT_COLORS[i % DOMAIN_WEIGHT_COLORS.length]}"></div>
+      </div>
+      <span class="domain-weight-stat">${row.count} · ${Math.round(row.pct)}%</span>
+    </div>`
+  ).join('');
+
+  section.innerHTML = `
+    <div class="domain-weight-header">
+      <span class="domain-weight-title">Tab share by domain</span>
+      <span class="domain-weight-total">${totalTabs} tab${totalTabs !== 1 ? 's' : ''}</span>
+    </div>
+    <div class="domain-weight-stack" role="img" aria-label="Stacked bar of tab counts by domain">${stackHtml}</div>
+    <div class="domain-weight-legend">${legendHtml}</div>`;
+  section.style.display = 'block';
+}
+
+function applyOpenTabsDisplay() {
+  const openTabsMissionsEl = document.getElementById('openTabsMissions');
+  const openTabsSection    = document.getElementById('openTabsSection');
+  if (!openTabsMissionsEl || !openTabsSection) return;
+
+  const query = getSearchQuery();
+  const displayGroups = filterDomainGroupsForSearch(domainGroups, query);
+  const realTabs = getRealTabs();
+
+  renderTabSearchResults(query);
+  renderDomainWeightBar(domainGroups, realTabs.length);
+
+  if (displayGroups.length > 0) {
+    openTabsMissionsEl.innerHTML = displayGroups.map(g => renderDomainCard(g)).join('');
+    openTabsSection.style.display = 'block';
+  } else if (query) {
+    openTabsMissionsEl.innerHTML = '<div class="tab-search-empty" style="padding:24px 0">No matching tabs in groups</div>';
+    openTabsSection.style.display = 'block';
+  } else {
+    openTabsSection.style.display = 'none';
+  }
+}
+
 
 /* ----------------------------------------------------------------
    HELPER: filter out browser-internal pages
@@ -1301,10 +1441,12 @@ async function renderStaticDashboard() {
   if (domainGroups.length > 0 && openTabsSection) {
     if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
     openTabsSectionCount.innerHTML = `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; <button class="action-btn" data-action="sort-tabs-window" style="font-size:11px;padding:3px 10px;" title="Reorder tabs in this window so same-site tabs sit together">Sort tabs in this window</button> &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
-    openTabsMissionsEl.innerHTML = domainGroups.map(g => renderDomainCard(g)).join('');
-    openTabsSection.style.display = 'block';
+    applyOpenTabsDisplay();
   } else if (openTabsSection) {
     openTabsSection.style.display = 'none';
+    const weightSection = document.getElementById('domainWeightSection');
+    if (weightSection) weightSection.style.display = 'none';
+    renderTabSearchResults('');
   }
 
   // --- Footer stats ---
@@ -1378,6 +1520,16 @@ document.addEventListener('click', async (e) => {
   if (action === 'focus-tab') {
     const tabUrl = actionEl.dataset.tabUrl;
     if (tabUrl) await focusTab(tabUrl);
+    return;
+  }
+
+  if (action === 'focus-tab-id') {
+    const tabId = Number(actionEl.dataset.tabId);
+    if (tabId) {
+      await focusTabById(tabId);
+      const panel = document.getElementById('tabSearchResults');
+      if (panel) panel.hidden = true;
+    }
     return;
   }
 
@@ -1602,6 +1754,37 @@ document.addEventListener('click', (e) => {
   const body = document.getElementById('archiveBody');
   if (body) {
     body.style.display = body.style.display === 'none' ? 'block' : 'none';
+  }
+});
+
+// ---- Tab search — filter dashboard and show jump list ----
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'tabSearchInput') {
+    applyOpenTabsDisplay();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && !e.target.matches('input, textarea')) {
+    e.preventDefault();
+    document.getElementById('tabSearchInput')?.focus();
+  }
+  if (e.key === 'Escape') {
+    const input = document.getElementById('tabSearchInput');
+    if (document.activeElement === input && input?.value) {
+      input.value = '';
+      applyOpenTabsDisplay();
+    }
+    const panel = document.getElementById('tabSearchResults');
+    if (panel) panel.hidden = true;
+  }
+});
+
+document.addEventListener('click', (e) => {
+  const wrap = document.querySelector('.tab-search-wrap');
+  if (wrap && !wrap.contains(e.target)) {
+    const panel = document.getElementById('tabSearchResults');
+    if (panel && getSearchQuery()) panel.hidden = true;
   }
 });
 
